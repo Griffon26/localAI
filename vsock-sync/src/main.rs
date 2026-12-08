@@ -23,9 +23,10 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
+use tokio::net::UnixStream;
 use tokio::sync::Mutex;
-use tokio_vsock::{VsockAddr, VsockListener, VsockStream};
+use tokio_vsock::{VsockAddr, VsockListener};
 
 mod secure_fs;
 use secure_fs::{is_allowed_extension, FileStamp, SyncDirectory, MAX_FILE_SIZE};
@@ -46,10 +47,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Host connects to the VM/client over vsock and syncs bidirectionally.
+    /// Host connects to a Firecracker vsock UDS and syncs bidirectionally.
     Host {
-        #[arg(short, long, default_value_t = 3)]
-        cid: u32,
+        /// Firecracker vsock Unix-domain socket (the configured uds_path).
+        #[arg(short, long)]
+        uds_path: PathBuf,
         #[arg(short, long, default_value_t = 5000)]
         port: u32,
         #[arg(short, long)]
@@ -172,24 +174,86 @@ impl InotifyWatcher {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    match cli.command {
-        Commands::Host { cid, port, sync_dir } => {
-            let stream = VsockStream::connect(VsockAddr::new(cid, port)).await
-                .with_context(|| format!("Failed connecting to vsock CID={cid} port={port}"))?;
+    tokio::select! {
+        result = run_command(cli.command) => match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("Error: {err:#}");
+                std::process::ExitCode::FAILURE
+            }
+        },
+        signal = tokio::signal::ctrl_c() => match signal {
+            Ok(()) => {
+                eprintln!("Interrupted (Ctrl-C)");
+                std::process::ExitCode::from(130)
+            }
+            Err(err) => {
+                eprintln!("Error listening for Ctrl-C: {err}");
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+async fn run_command(command: Commands) -> Result<()> {
+    match command {
+        Commands::Host { uds_path, port, sync_dir } => {
+            let stream = connect_firecracker_vsock(&uds_path, port).await
+                .with_context(|| format!("Failed connecting through Firecracker vsock socket {uds_path:?} to guest port {port}"))?;
+            println!("Connected to Firecracker guest via {} (port {port})", uds_path.display());
             run_sync_session("HOST", stream, sync_dir).await
         }
         Commands::Guest { port, sync_dir } => {
             let listener = VsockListener::bind(VsockAddr::new(libc::VMADDR_CID_ANY, port))
                 .with_context(|| format!("Failed binding vsock port {port}"))?;
-            let (stream, _) = listener.accept().await?;
+            println!("Listening for Firecracker vsock connections on guest port {port}");
+            println!("Waiting for connection (Ctrl-C to stop)...");
+            let (stream, peer) = listener.accept().await?;
+            println!("Accepted vsock connection from {peer:?}");
             run_sync_session("GUEST", stream, sync_dir).await
         }
     }
 }
 
-async fn run_sync_session(role: &str, stream: VsockStream, sync_dir: PathBuf) -> Result<()> {
+/// Connect to Firecracker's host-side AF_UNIX vsock proxy and request a
+/// connection to the guest's AF_VSOCK port.
+async fn connect_firecracker_vsock(uds_path: &Path, port: u32) -> Result<UnixStream> {
+    let mut stream = UnixStream::connect(uds_path).await
+        .with_context(|| format!("Could not connect to Firecracker UDS {}", uds_path.display()))?;
+
+    stream.write_all(format!("CONNECT {port}\n").as_bytes()).await?;
+    stream.flush().await?;
+
+    // Read only the Firecracker greeting, one byte at a time, so no bytes from
+    // the binary synchronization protocol can be accidentally buffered here.
+    let mut response = Vec::with_capacity(32);
+    loop {
+        let byte = stream.read_u8().await
+            .context("Firecracker closed the UDS before acknowledging CONNECT; check that the guest is running and listening on this port")?;
+        if byte == b'\n' {
+            break;
+        }
+        if response.len() >= 128 {
+            return Err(anyhow!("Firecracker CONNECT response exceeded 128 bytes"));
+        }
+        response.push(byte);
+    }
+
+    let response = String::from_utf8(response).context("Firecracker returned a non-UTF-8 CONNECT response")?;
+    let assigned_port = response.strip_prefix("OK ")
+        .ok_or_else(|| anyhow!("Firecracker rejected CONNECT request: {response}"))?;
+    assigned_port.parse::<u32>()
+        .with_context(|| format!("Invalid Firecracker CONNECT acknowledgement: {response:?}"))?;
+
+    Ok(stream)
+}
+
+async fn run_sync_session<S>(role: &str, stream: S, sync_dir: PathBuf) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let root_canonical = fs::canonicalize(&sync_dir).with_context(|| format!("Failed canonicalizing sync_dir {sync_dir:?}"))?;
     let sync_root = Arc::new(SyncDirectory::open(&root_canonical)?);
 
@@ -198,34 +262,19 @@ async fn run_sync_session(role: &str, stream: VsockStream, sync_dir: PathBuf) ->
     let baseline = scan_tree(&root_canonical, &sync_root)?;
     let cache = Arc::new(Mutex::new(SyncCache { files: baseline.files, directories: baseline.directories }));
 
-    let (reader, writer) = stream.into_split();
+    // Generic Tokio halves let the same protocol operate over guest VsockStream and
+    // host UnixStream. Keeping these futures in this task also means Ctrl-C drops both
+    // loops instead of leaving detached background tasks behind.
+    let (reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(writer));
-    let recv_task = {
-        let sync_root = Arc::clone(&sync_root);
-        let cache = Arc::clone(&cache);
-        let role = role.to_string();
-        tokio::spawn(async move { recv_loop(&role, reader, sync_root, cache).await })
-    };
-    let send_task = {
-        let sync_root = Arc::clone(&sync_root);
-        let cache = Arc::clone(&cache);
-        let writer = Arc::clone(&writer);
-        let role = role.to_string();
-        tokio::spawn(async move { send_loop(&role, root_canonical, sync_root, cache, writer).await })
-    };
-    let mut recv_task = recv_task;
-    let mut send_task = send_task;
+    let recv = recv_loop(role, reader, Arc::clone(&sync_root), Arc::clone(&cache));
+    let send = send_loop(role, root_canonical, sync_root, cache, writer);
+    tokio::pin!(recv);
+    tokio::pin!(send);
+
     tokio::select! {
-        res = &mut recv_task => {
-            send_task.abort();
-            let _ = send_task.await;
-            res??;
-        }
-        res = &mut send_task => {
-            recv_task.abort();
-            let _ = recv_task.await;
-            res??;
-        }
+        result = &mut recv => result?,
+        result = &mut send => result?,
     }
     Ok(())
 }
@@ -255,13 +304,16 @@ fn scan_tree(root: &Path, sync_root: &SyncDirectory) -> Result<Snapshot> {
     Ok(snapshot)
 }
 
-async fn send_loop(
+async fn send_loop<W>(
     role: &str,
     root_dir: PathBuf,
     sync_root: Arc<SyncDirectory>,
     cache: Arc<Mutex<SyncCache>>,
-    writer: Arc<Mutex<tokio_vsock::OwnedWriteHalf>>,
-) -> Result<()> {
+    writer: Arc<Mutex<W>>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let mut watcher = InotifyWatcher::new(&root_dir)?;
     // Detect changes made between the baseline scan and watcher installation.
     reconcile_local(role, &root_dir, &sync_root, &cache, &writer).await?;
@@ -281,13 +333,16 @@ async fn send_loop(
     }
 }
 
-async fn reconcile_local(
+async fn reconcile_local<W>(
     role: &str,
     root_dir: &Path,
     sync_root: &SyncDirectory,
     cache: &Arc<Mutex<SyncCache>>,
-    writer: &Arc<Mutex<tokio_vsock::OwnedWriteHalf>>,
-) -> Result<()> {
+    writer: &Arc<Mutex<W>>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let snapshot = scan_tree(root_dir, sync_root)?;
     let (cached_files, cached_dirs) = {
         let guard = cache.lock().await;
@@ -350,12 +405,15 @@ async fn reconcile_local(
     Ok(())
 }
 
-async fn recv_loop(
+async fn recv_loop<R>(
     role: &str,
-    mut reader: tokio_vsock::OwnedReadHalf,
+    mut reader: R,
     sync_root: Arc<SyncDirectory>,
     cache: Arc<Mutex<SyncCache>>,
-) -> Result<()> {
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
     loop {
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic).await?;
