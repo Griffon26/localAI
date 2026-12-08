@@ -11,6 +11,7 @@ mkfs.ext4 -F -d out/workspace.tar out/workspace.ext4
 
 # Start firecracker
 SOCKETDIR=out/firecracker-sockets
+rm -rf "${SOCKETDIR}"
 mkdir -p "${SOCKETDIR}"
 chmod go-rwx "${SOCKETDIR}"
 firecracker --api-sock "${SOCKETDIR}/api.sock" --config-file vm_config.json
