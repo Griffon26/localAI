@@ -35,6 +35,9 @@ YAML_DIR="/home/sandboxuser/.omp/agent"
 cat "${YAML_DIR}/models.yml.template" | sed -e "s/contextWindow: NNNN/contextWindow: ${CONTEXT_SIZE}/" > "${YAML_DIR}/models.yml"
 chown sandboxuser:sandboxgroup "${YAML_DIR}/models.yml"
 
+echo "--- Starting sync daemon ---"
+su -s /bin/sh sandboxuser -c 'exec /usr/bin/vsock-sync guest --sync-dir /mnt/workspace' >> /tmp/vsock-sync-guest.log 2>&1 &
+
 echo "--- Custom Script Init Booted Successfully ---"
 echo "--- Oh My Pi Harness Ready ---"
 

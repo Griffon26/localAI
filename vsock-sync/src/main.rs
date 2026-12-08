@@ -22,10 +22,12 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
+use tokio::time::sleep;
 use tokio_vsock::{VsockAddr, VsockListener};
 
 mod secure_fs;
@@ -37,6 +39,7 @@ const OP_DELETE: u8 = 2;
 const OP_MKDIR: u8 = 3;
 const OP_RMDIR: u8 = 4;
 const MAX_PATH_SIZE: usize = 4096;
+const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
 #[command(name = "vsock-sync", about = "Simple bidirectional vsock file sync")]
@@ -200,7 +203,7 @@ async fn main() -> std::process::ExitCode {
 async fn run_command(command: Commands) -> Result<()> {
     match command {
         Commands::Host { uds_path, port, sync_dir } => {
-            let stream = connect_firecracker_vsock(&uds_path, port).await
+            let stream = connect_firecracker_vsock_with_retry(&uds_path, port, HOST_CONNECT_TIMEOUT).await
                 .with_context(|| format!("Failed connecting through Firecracker vsock socket {uds_path:?} to guest port {port}"))?;
             println!("Connected to Firecracker guest via {} (port {port})", uds_path.display());
             run_sync_session("HOST", stream, sync_dir).await
@@ -213,6 +216,34 @@ async fn run_command(command: Commands) -> Result<()> {
             let (stream, peer) = listener.accept().await?;
             println!("Accepted vsock connection from {peer:?}");
             run_sync_session("GUEST", stream, sync_dir).await
+        }
+    }
+}
+
+async fn connect_firecracker_vsock_with_retry(
+    uds_path: &Path,
+    port: u32,
+    timeout: Duration,
+) -> Result<UnixStream> {
+    let deadline = Instant::now() + timeout;
+    let retry_delay = Duration::from_secs(1);
+    let mut attempt = 0usize;
+
+    loop {
+        attempt += 1;
+        match connect_firecracker_vsock(uds_path, port).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(err).with_context(|| {
+                        format!("Exhausted {attempt} connection attempt(s) over {:?}", timeout)
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                println!("Retrying connection to vsock-sync server...");
+                sleep(retry_delay.min(remaining)).await;
+            }
         }
     }
 }
