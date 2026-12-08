@@ -12,7 +12,16 @@ use uuid::Uuid;
 #[cfg(not(target_os = "linux"))]
 compile_error!("vsock-sync secure filesystem operations require Linux openat2()");
 
-pub const ALLOWED_EXTENSIONS: &[&str] = &[".txt", ".md", ".json", ".yaml", ".yml", ".py", ".rs"];
+// Unsafe extensions:
+// .rs: unsafe because procedural macros can execute arbitrary code during compilation
+pub const ALLOWED_EXTENSIONS: &[&str] = &[
+    ".c",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".py", // Only safe if opened as an untrusted project
+    ".txt"
+];
 pub const MAX_FILE_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 
 #[repr(C)]
