@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
 FROM alpine:3.20
 
-# 1. Install necessary core dependencies for networking and OMP runtime
+# Install necessary core dependencies for networking and OMP runtime
 RUN apk add --no-cache curl bash nodejs npm iproute2 python3 tzdata
+
+# Install build tools
+RUN apk add --no-cache build-base git xmake
 
 ARG HOST_TZ
 RUN test -f "/usr/share/zoneinfo/${HOST_TZ}" && \
@@ -26,6 +29,8 @@ RUN chmod +rx /usr/bin/vsock-sync
 
 COPY files/.profile /home/sandboxuser/.profile
 RUN mkdir /home/sandboxuser/.omp
+COPY files/AGENTS.md /home/sandboxuser/.omp/agent/AGENTS.md
+COPY files/RULES.md /home/sandboxuser/.omp/agent/RULES.md
 COPY files/config.yml /home/sandboxuser/.omp/agent/config.yml
 COPY files/models.yml.template /home/sandboxuser/.omp/agent/models.yml.template
 
