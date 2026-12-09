@@ -281,6 +281,14 @@ async fn connect_firecracker_vsock(uds_path: &Path, port: u32) -> Result<UnixStr
     Ok(stream)
 }
 
+fn enforce_guest_to_host_ext_filter_on_send(role: &str) -> bool {
+    role == "GUEST"
+}
+
+fn enforce_guest_to_host_ext_filter_on_recv(role: &str) -> bool {
+    role == "HOST"
+}
+
 async fn run_sync_session<S>(role: &str, stream: S, sync_dir: PathBuf) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -290,7 +298,7 @@ where
 
     // Establish the assumed-in-sync baseline before installing the watcher. A second
     // reconciliation immediately after watcher installation closes the scan/watch gap.
-    let baseline = scan_tree(&root_canonical, &sync_root)?;
+    let baseline = scan_tree(role, &root_canonical, &sync_root)?;
     let cache = Arc::new(Mutex::new(SyncCache { files: baseline.files, directories: baseline.directories }));
 
     // Generic Tokio halves let the same protocol operate over guest VsockStream and
@@ -310,8 +318,15 @@ where
     Ok(())
 }
 
-fn scan_tree(root: &Path, sync_root: &SyncDirectory) -> Result<Snapshot> {
-    fn visit(root: &Path, dir: &Path, sync_root: &SyncDirectory, snapshot: &mut Snapshot) -> Result<()> {
+fn scan_tree(role: &str, root: &Path, sync_root: &SyncDirectory) -> Result<Snapshot> {
+    let filter_ext = enforce_guest_to_host_ext_filter_on_send(role);
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        sync_root: &SyncDirectory,
+        filter_ext: bool,
+        snapshot: &mut Snapshot,
+    ) -> Result<()> {
         for entry in fs::read_dir(dir).with_context(|| format!("Failed scanning directory {dir:?}"))? {
             let entry = entry?;
             let path = entry.path();
@@ -323,15 +338,15 @@ fn scan_tree(root: &Path, sync_root: &SyncDirectory) -> Result<Snapshot> {
             };
             if file_type.is_dir() {
                 snapshot.directories.insert(rel_str.to_owned());
-                visit(root, &path, sync_root, snapshot)?;
-            } else if file_type.is_file() && is_allowed_extension(rel) {
+                visit(root, &path, sync_root, filter_ext, snapshot)?;
+            } else if file_type.is_file() && (!filter_ext || is_allowed_extension(rel)) {
                 if let Some(stamp) = sync_root.stat_rel(rel)? { snapshot.files.insert(rel_str.to_owned(), stamp); }
             }
         }
         Ok(())
     }
     let mut snapshot = Snapshot::default();
-    visit(root, root, sync_root, &mut snapshot)?;
+    visit(root, root, sync_root, filter_ext, &mut snapshot)?;
     Ok(snapshot)
 }
 
@@ -374,7 +389,8 @@ async fn reconcile_local<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let snapshot = scan_tree(root_dir, sync_root)?;
+    let filter_ext = enforce_guest_to_host_ext_filter_on_send(role);
+    let snapshot = scan_tree(role, root_dir, sync_root)?;
     let (cached_files, cached_dirs) = {
         let guard = cache.lock().await;
         (guard.files.clone(), guard.directories.clone())
@@ -386,6 +402,9 @@ where
         .cloned().collect();
     deleted_files.sort();
     for path in deleted_files {
+        if filter_ext && !is_allowed_extension(Path::new(&path)) {
+            continue;
+        }
         let mut w = writer.lock().await;
         write_path_frame(&mut *w, OP_DELETE, &path).await?;
         drop(w);
@@ -419,6 +438,9 @@ where
     let mut files: Vec<(String, FileStamp)> = snapshot.files.into_iter().collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, scanned_stamp) in files {
+        if filter_ext && !is_allowed_extension(Path::new(&path)) {
+            continue;
+        }
         if cached_files.get(&path).copied() == Some(scanned_stamp) { continue; }
         let rel_path = Path::new(&path);
         match sync_root.read_file_rel(rel_path) {
@@ -445,6 +467,7 @@ async fn recv_loop<R>(
 where
     R: AsyncRead + Unpin,
 {
+    let filter_ext = enforce_guest_to_host_ext_filter_on_recv(role);
     loop {
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic).await?;
@@ -466,7 +489,7 @@ where
                 if payload_len > MAX_FILE_SIZE { return Err(anyhow!("Payload exceeds MAX_FILE_SIZE: {payload_len}")); }
                 let mut payload = vec![0u8; payload_len];
                 reader.read_exact(&mut payload).await?;
-                if !is_allowed_extension(rel_path) {
+                if filter_ext && !is_allowed_extension(rel_path) {
                     eprintln!("[{role}] WARN: ignoring disallowed extension for {rel_str:?}");
                     continue;
                 }
@@ -476,7 +499,7 @@ where
                 }
             }
             OP_DELETE => {
-                if !is_allowed_extension(rel_path) {
+                if filter_ext && !is_allowed_extension(rel_path) {
                     eprintln!("[{role}] WARN: ignoring disallowed DELETE for {rel_str:?}");
                     continue;
                 }
