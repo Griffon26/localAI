@@ -7,5 +7,7 @@ cd out
 
 source "selected-model.sh"
 
-wget "${MODEL_URL}"
+for url in ${MODEL_URLS}; do
+  wget "${url}"
+done
 
