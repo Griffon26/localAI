@@ -1,3 +1,17 @@
+# Overview
+
+The goal of this project is to run a local AI coding agent safely, protecting
+your system even if the model or harness acts maliciously, without forcing you
+to manually inspect every single operation.
+
+It achieves this by running the agent harness inside a Firecracker microVM with:
+* No internet or LAN access
+* Restricted disk access: _Read-only by default, with write permissions limited
+  strictly to a copy of a user-provided workspace directory_
+* Filtered workspace directory synchronization: _Syncs all files from the host
+  to the guest, while only syncing changes back from the guest to the host for
+  allowlisted file extensions (e.g., .cpp, .h, .txt)_
+
 # Prerequisites
 
 - installed packages:
